@@ -179,7 +179,7 @@ describe("mapHttpError", () => {
     const e = mapHttpError(402, {
       error: "out_of_credits",
       reason: "out_of_capacity",
-      detail: "Out of Lune credits: this call needs 1 and nothing is left.",
+      detail: "Out of Lune requests: this call needs 1 and nothing is left.",
       tier: "free",
       units_required: 1,
       daily_limit: 10,
@@ -189,16 +189,16 @@ describe("mapHttpError", () => {
       max_units_now: 0,
       resets_at: "2026-08-16T00:00:00Z",
       upgrade_hint:
-        "A higher plan gives more credits a day: Pro 300 credits a day, Max 600 credits a day.",
+        "A higher plan raises the daily allowance: Pro 300/day, Max 600/day.",
       upgrade_url: "https://lune/dashboard/settings/billing",
       buy_credits_url: "https://lune/dashboard/settings/billing",
     });
 
     expect(e.message).toContain(
-      "Usage: 10/10 of today's credits used (free plan), 0 extra credits left.",
+      "Usage: 10/10 requests used in today's allowance (free plan), 0 prepaid credits left.",
     );
-    expect(e.message).toContain("renew at 2026-08-16T00:00:00Z");
-    expect(e.message).toContain("Pro 300 credits a day, Max 600 credits a day");
+    expect(e.message).toContain("resets at 2026-08-16T00:00:00Z");
+    expect(e.message).toContain("Pro 300/day, Max 600/day");
     expect(e.message).toContain("https://lune/dashboard/settings/billing");
     expect(e.message).toContain("stop calling Lune tools");
     // Nothing is spendable, so there is no smaller retry to suggest.
@@ -223,12 +223,12 @@ describe("mapHttpError", () => {
       credits_remaining: 0,
       max_units_now: 0,
       upgrade_hint:
-        "This is already the largest daily allowance, so extra credits are " +
-        "the only way to add more today.",
+        "This is already the largest daily allowance, so prepaid credits are " +
+        "the only way to add capacity today.",
       buy_credits_url: "https://x/billing",
     });
 
-    expect(e.message).toContain("extra credits are the only way");
+    expect(e.message).toContain("prepaid credits are the only way");
     expect(e.message).not.toContain("bigger plan");
     expect(e.message).toContain("Send the user to https://x/billing");
   });
@@ -284,15 +284,15 @@ describe("mapHttpError", () => {
     });
 
     expect(e.message).toContain("so will retrying after the reset");
-    expect(e.message).toContain(
-      "more than the whole 10-credit daily allowance",
-    );
+    expect(e.message).toContain("more than the whole 10/day allowance");
     expect(e.message).toContain("a call of 10 or fewer would fit");
     expect(e.message).toMatch(/stop calling Lune tools/i);
     // The ways-out line must agree with that: offering the reset one line above
     // "the reset will not help either" is the same broken promise, twice.
-    expect(e.message).not.toContain("wait for today's credits to renew");
-    expect(e.message).toContain("Ways to continue: buy extra credits");
+    expect(e.message).not.toContain("wait for the daily reset");
+    expect(e.message).toContain(
+      "Ways to continue: add capacity with prepaid credits",
+    );
   });
 
   it("402 whose numbers show capacity again asks for one verbatim retry", () => {
@@ -385,11 +385,11 @@ describe("mapHttpError", () => {
   it("402 falls back to the API detail sentence when the numbers are missing", () => {
     const e = mapHttpError(402, {
       error: "out_of_credits",
-      detail: "Out of Lune credits: today's credits renew at midnight UTC.",
+      detail: "Out of Lune requests: the allowance resets at midnight UTC.",
     });
 
     expect(e.message).toContain(
-      "Out of Lune credits: today's credits renew at midnight UTC.",
+      "Out of Lune requests: the allowance resets at midnight UTC.",
     );
   });
 

@@ -214,7 +214,7 @@ describe("paper tools", () => {
       credits_remaining: 0,
       resets_at: "2026-08-16T00:00:00Z",
       upgrade_hint:
-        "A higher plan gives more credits a day: Pro 300 credits a day, Max 600 credits a day.",
+        "A higher plan raises the daily allowance: Pro 300/day, Max 600/day.",
       upgrade_url: "https://lune/dashboard/settings/billing",
       buy_credits_url: "https://lune/dashboard/settings/billing",
     });
@@ -226,9 +226,9 @@ describe("paper tools", () => {
     expect(r.isError).toBe(true);
     const text = r.content[0]!.text;
     expect(text).toContain("Lune quota exhausted");
-    expect(text).toContain("10/10 of today's credits used");
-    expect(text).toContain("renew at 2026-08-16T00:00:00Z");
-    expect(text).toContain("Pro 300 credits a day, Max 600 credits a day");
+    expect(text).toContain("10/10 requests used in today's allowance");
+    expect(text).toContain("resets at 2026-08-16T00:00:00Z");
+    expect(text).toContain("Pro 300/day, Max 600/day");
     expect(text).toContain(
       "buy_credits_url=https://lune/dashboard/settings/billing",
     );

@@ -146,9 +146,9 @@ from `LUNE_API_KEY` instead. The credential is one of these:
 
 An OAuth connection always bills the signed-in person's personal team, drawing
 on its plan, daily allowance and credits. An access key bills the team it was
-created in, so a key is how a shared team's plan pays for an agent. How credits
+created in, so a key is how a shared team's plan pays for an agent. How requests
 are counted is in
-[plans and credits](https://luneresearch.com/docs/concepts/quotas-and-billing).
+[quotas and billing](https://luneresearch.com/docs/concepts/quotas-and-billing).
 
 ### OAuth for connector builders
 
@@ -296,7 +296,7 @@ About the hosted endpoint:
 - [Web AI apps](https://luneresearch.com/docs/mcp/remote)
 - [Local AI agents](https://luneresearch.com/docs/mcp/stdio)
 - [Authentication guide for agents (auth.md)](https://luneresearch.com/auth.md)
-- [Plans and credits](https://luneresearch.com/docs/concepts/quotas-and-billing)
+- [Quotas and billing](https://luneresearch.com/docs/concepts/quotas-and-billing)
 - [Troubleshooting](https://luneresearch.com/docs/troubleshooting)
 
 ## Support

@@ -93,8 +93,8 @@ function flattenDetail(body: ApiErrorBody): ApiErrorBody {
  *
  * Falls back to `max(remaining_today, credits_remaining)` for an API that predates
  * `max_units_now`. It is a MAX, never a sum: admission is per-lane and
- * all-or-nothing (a call is paid entirely from today's credits or entirely from
- * extra credits), so 3 of today's credits plus 1 extra serve a batch of 3, not 4.
+ * all-or-nothing (a call is paid entirely from today's allowance or entirely from
+ * credits), so 3 leftover requests plus 1 credit serves a batch of 3, not 4.
  * Advertising the sum told agents to retry a batch that 402s again.
  */
 function maxUnitsNow(body: ApiErrorBody): number | undefined {
@@ -142,8 +142,8 @@ function quotaUsageLine(body: ApiErrorBody): string | undefined {
   const plan = asText(body.tier);
 
   return (
-    `Usage: ${used}/${limit} of today's credits used` +
-    `${plan ? ` (${plan} plan)` : ""}, ${plural(credits, "extra credit")} left.`
+    `Usage: ${used}/${limit} requests used in today's allowance` +
+    `${plan ? ` (${plan} plan)` : ""}, ${plural(credits, "prepaid credit")} left.`
   );
 }
 
@@ -191,7 +191,7 @@ function batchTooLargeMessage(
   const knob = toolName ? FANOUT_RETRY_KNOB.get(toolName) : undefined;
 
   const lines = [
-    `Lune did not run this call: a batch uses one credit per item, so it ` +
+    `Lune did not run this call: a batch reserves one request per item, so it ` +
       `needed ${needed}, and the most Lune can serve right now is ${servable}.`,
   ];
 
@@ -199,7 +199,7 @@ function batchTooLargeMessage(
 
   if (usage) {
     lines.push(
-      `${usage} A call draws on today's credits or on extra credits, never both, so ` +
+      `${usage} A call draws on the allowance or on credits, never both, so ` +
         `${servable} is the ceiling for one call.`,
     );
   }
@@ -279,24 +279,24 @@ function noCapacityMessage(body: ApiErrorBody): string {
     addCapacityLine(
       body,
       resetHelps
-        ? "Ways to continue: wait for today's credits to renew, or buy extra " +
-            "credits now (they never expire)."
-        : "Ways to continue: buy extra credits (they never expire) or move to a " +
-            "bigger plan.",
+        ? "Ways to continue: wait for the daily reset, or add capacity now with " +
+            "prepaid credits (they never expire)."
+        : "Ways to continue: add capacity with prepaid credits (they never expire) " +
+            "or a bigger plan.",
     ),
   );
 
   if (!resetHelps) {
     lines.push(
       `Retrying will fail the same way, and so will retrying after the reset: ` +
-        `this one call needs ${needed} credits, more than the whole ${limit}-credit ` +
-        `daily allowance (a call of ${limit} or fewer would fit). Stop calling Lune ` +
+        `this one call needs ${needed} requests, more than the whole ${limit}/day ` +
+        `allowance (a call of ${limit} or fewer would fit). Stop calling Lune ` +
         "tools and tell the user the above.",
     );
   } else {
     lines.push(
       `Retrying will fail the same way${
-        resetsAt ? ` until today's credits renew at ${resetsAt}` : ""
+        resetsAt ? ` until the allowance resets at ${resetsAt}` : ""
       }, so stop calling Lune tools, tell the user the above, and do not quietly ` +
         `answer their research question from a non-Lune source instead.`,
     );
