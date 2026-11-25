@@ -140,8 +140,8 @@ export const PAPER_TOOLS: ToolDef[] = [
       "metadata, abstract, ids, and the matched `contexts` spans to ground or quote from; " +
       "`detail: false` returns concise hits with one `snippet`. `paper_id` is a handle for " +
       "YOU to fetch full text via `get_paper_fulltext`; cite papers by title, authors, and " +
-      "venue, never by id. Billing: each query variant counts as one search against your quota " +
-      "(an 8-query call costs 8), since the server runs a full search pipeline per variant; " +
+      "venue, never by id. Billing: each query variant uses one credit " +
+      "(an 8-query call costs 8 credits), since the server runs a full search pipeline per variant; " +
       "prefer a focused set of genuinely distinct angles over padding the list.",
     inputSchema: SearchManyInput,
     outputSchema: SearchPapersManyOutput,
