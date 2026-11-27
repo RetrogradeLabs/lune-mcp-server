@@ -243,6 +243,10 @@ function isExpiredPayload(payload: JWTPayload): boolean {
   return isJsonNumber(exp) && exp < Date.now() / 1000 - CLOCK_TOLERANCE_S;
 }
 
+export function isLuneOAuthToken(token: string): boolean {
+  return decodedAlgorithm(token) === "RS256";
+}
+
 /**
  * Inspect a bearer without changing the resource-server decision contract.
  * Only a successfully verified Lune RS256 token yields an analytics identity;

@@ -28,12 +28,24 @@ export interface Cache {
 
 export interface RedisClientOptions {
   url: string;
-  socket: { reconnectStrategy(retries: number): number | Error };
+  disableOfflineQueue?: boolean;
+  socket: {
+    connectTimeout?: number;
+    reconnectStrategy(retries: number): number | Error;
+  };
 }
 
+export type RedisClientEvent = "error" | "ready" | "end" | "reconnecting";
+
 export interface RedisCacheClient {
+  readonly isOpen?: boolean;
   on(event: "error", listener: (cause: Error) => void): RedisCacheClient;
+  on(
+    event: Exclude<RedisClientEvent, "error">,
+    listener: () => void,
+  ): RedisCacheClient;
   connect(): Promise<RedisCacheClient>;
+  disconnect?(): Promise<void>;
   get(key: string): Promise<string | null>;
   set(
     key: string,
@@ -45,6 +57,41 @@ export interface RedisCacheClient {
     MATCH: string;
     COUNT: number;
   }): AsyncIterable<string | string[]>;
+}
+
+const REDIS_CONNECT_TIMEOUT_MS = 1_000;
+
+const REDIS_COMMAND_TIMEOUT_MS = 250;
+
+const MAX_INFLIGHT_REDIS_COMMANDS = 128;
+
+const MAX_CONSECUTIVE_TIMEOUTS = 5;
+
+async function withBoundedTimeout<T>(
+  operation: Promise<T>,
+  timeoutMs: number,
+  label: string,
+): Promise<T> {
+  // Swallow late rejections if the timeout wins first so Node never sees an
+  // unhandled rejection from an abandoned cache op.
+  void operation.catch(() => undefined);
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  try {
+    return await Promise.race([
+      operation,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`${label} timed out after ${timeoutMs}ms`)),
+          timeoutMs,
+        );
+        timer.unref();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 export type RedisClientFactory = (
@@ -123,20 +170,37 @@ const NAMESPACE_PREFIX = process.env.LUNE_CACHE_NAMESPACE ?? "v2";
 export class RedisCache implements Cache {
   private readonly client: RedisCacheClient;
   private connected = false;
+  private connectInitiated = false;
   private connecting: Promise<void> | null = null;
+  private inFlightCommands = 0;
+  private consecutiveTimeouts = 0;
 
   constructor(
     redisUrl: string,
     private readonly namespace: string,
     private readonly defaultTtlMs: number,
     createRedisClient: RedisClientFactory = nodeRedisClientFactory,
+    private readonly commandTimeoutMs: number = REDIS_COMMAND_TIMEOUT_MS,
   ) {
     this.client = createRedisClient({
       url: redisUrl,
+      disableOfflineQueue: true,
       socket: {
+        connectTimeout: REDIS_CONNECT_TIMEOUT_MS,
         // The per-attempt cap keeps a Redis blip from blocking tool calls.
         reconnectStrategy: (retries) => Math.min(50 + retries * 50, 3000),
       },
+    });
+    this.client.on("ready", () => {
+      this.connected = true;
+      this.consecutiveTimeouts = 0;
+    });
+    this.client.on("reconnecting", () => {
+      this.connected = false;
+    });
+    this.client.on("end", () => {
+      this.connected = false;
+      this.connectInitiated = false;
     });
     this.client.on("error", (cause) => {
       // Don't kill the process on connection blips; cache calls degrade to
@@ -149,12 +213,23 @@ export class RedisCache implements Cache {
     if (this.connected) return;
 
     if (this.connecting) return this.connecting;
-    this.connecting = this.client
-      .connect()
+
+    // node-redis stays open while reconnectStrategy runs; never call connect() again.
+    if (this.client.isOpen || this.connectInitiated) return;
+
+    this.connectInitiated = true;
+    this.connecting = withBoundedTimeout(
+      this.client.connect(),
+      REDIS_CONNECT_TIMEOUT_MS,
+      "redis connect",
+    )
       .then(() => {
         this.connected = true;
       })
       .catch((cause) => {
+        this.connected = false;
+
+        if (!this.client.isOpen) this.connectInitiated = false;
         console.error(`[mcp/cache] redis connect failed: ${messageOf(cause)}`);
       })
       .finally(() => {
@@ -162,6 +237,53 @@ export class RedisCache implements Cache {
       });
 
     return this.connecting;
+  }
+
+  private async runBoundedCommand<T>(
+    label: string,
+    run: () => Promise<T>,
+  ): Promise<T> {
+    if (this.inFlightCommands >= MAX_INFLIGHT_REDIS_COMMANDS) {
+      throw new Error(`${label} skipped: in-flight command cap reached`);
+    }
+
+    this.inFlightCommands++;
+    let op: Promise<T>;
+
+    try {
+      op = run();
+    } catch (cause) {
+      this.inFlightCommands--;
+      throw cause;
+    }
+
+    // Hold the concurrency slot until the underlying command settles or disconnect rejects it.
+    const release = (): void => {
+      this.inFlightCommands = Math.max(0, this.inFlightCommands - 1);
+    };
+
+    void op.then(release, release);
+
+    try {
+      const result = await withBoundedTimeout(op, this.commandTimeoutMs, label);
+
+      this.consecutiveTimeouts = 0;
+
+      return result;
+    } catch (cause) {
+      if (messageOf(cause).includes("timed out")) {
+        this.consecutiveTimeouts++;
+
+        if (this.consecutiveTimeouts >= MAX_CONSECUTIVE_TIMEOUTS) {
+          this.connected = false;
+          this.connectInitiated = false;
+          this.consecutiveTimeouts = 0;
+          void this.client.disconnect?.().catch(() => undefined);
+        }
+      }
+
+      throw cause;
+    }
   }
 
   private k(key: string): string {
@@ -173,7 +295,10 @@ export class RedisCache implements Cache {
       await this.ensureConnected();
 
       if (!this.connected) return undefined;
-      const raw = await this.client.get(this.k(key));
+
+      const raw = await this.runBoundedCommand("redis GET", () =>
+        this.client.get(this.k(key)),
+      );
 
       if (raw === null) return undefined;
 
@@ -197,7 +322,9 @@ export class RedisCache implements Cache {
         Math.round((ttlMs ?? this.defaultTtlMs) / 1000),
       );
 
-      await this.client.set(this.k(key), payload, { EX: seconds });
+      await this.runBoundedCommand("redis SET", () =>
+        this.client.set(this.k(key), payload, { EX: seconds }),
+      );
     } catch (cause) {
       console.error(`[mcp/cache] redis SET dropped: ${messageOf(cause)}`);
     }

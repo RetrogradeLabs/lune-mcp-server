@@ -379,13 +379,9 @@ function packedMessage(
  *   • No match / endpoint unreachable → return the raw input unchanged
  *     and let the downstream call's 404 or 422 surface as the agent's signal.
  */
-async function resolveConferenceArg(
+async function fetchConferenceList(
   api: KyInstance,
-  raw: string,
-  field: ConferenceField,
-): Promise<string> {
-  let list: ConferenceCandidate[] | null = null;
-
+): Promise<ConferenceCandidate[] | null> {
   try {
     const r = await cachedJson<ConferenceCandidate[]>(
       api,
@@ -397,12 +393,19 @@ async function resolveConferenceArg(
       },
     );
 
-    if (Array.isArray(r)) list = r;
+    return Array.isArray(r) ? r : null;
   } catch {
     // Unreachable conferences endpoint shouldn't break the tool; fall
     // through and let the downstream call surface its own error.
+    return null;
   }
+}
 
+function matchConferenceArg(
+  raw: string,
+  field: ConferenceField,
+  list: ConferenceCandidate[] | null,
+): string {
   if (!list) return raw;
 
   const result = resolveConferenceShortName(raw, list);
@@ -425,6 +428,16 @@ async function resolveConferenceArg(
       return raw;
     }
   }
+}
+
+async function resolveConferenceArg(
+  api: KyInstance,
+  raw: string,
+  field: ConferenceField,
+): Promise<string> {
+  const list = await fetchConferenceList(api);
+
+  return matchConferenceArg(raw, field, list);
 }
 
 /**
@@ -568,11 +581,17 @@ async function applySharedFilters(
   filters: SharedFilterTarget,
   conferenceKey: "conference" | "conference_short_name",
 ): Promise<void> {
+  const needsConferences =
+    Boolean(filters.conference) ||
+    Boolean(filters.venues && filters.venues.length > 0);
+
+  const list = needsConferences ? await fetchConferenceList(api) : null;
+
   if (filters.conference) {
-    body[conferenceKey] = await resolveConferenceArg(
-      api,
+    body[conferenceKey] = matchConferenceArg(
       filters.conference,
       "conference",
+      list,
     );
   }
 
@@ -583,8 +602,8 @@ async function applySharedFilters(
   if (filters.year_max !== undefined) body.year_max = filters.year_max;
 
   if (filters.venues && filters.venues.length > 0) {
-    body.venues = await Promise.all(
-      filters.venues.map((v) => resolveConferenceArg(api, v, "venues")),
+    body.venues = filters.venues.map((v) =>
+      matchConferenceArg(v, "venues", list),
     );
   }
 }

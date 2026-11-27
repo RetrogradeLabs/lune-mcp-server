@@ -5,23 +5,29 @@ import express, {
   type Response,
 } from "express";
 import type { Server as HttpServer } from "node:http";
-import type { AddressInfo } from "node:net";
+import { BlockList, isIP, type AddressInfo } from "node:net";
 import { createHash } from "node:crypto";
 import {
   createMcpHandler,
   PROTOCOL_VERSION_META_KEY,
   type McpHttpHandler,
 } from "@modelcontextprotocol/server";
-import { toNodeHandler } from "@modelcontextprotocol/node";
+import { toNodeHandler, toWebRequest } from "@modelcontextprotocol/node";
 import { makeServer, SERVER_VERSION } from "../server.js";
 import { messageOf } from "../cause.js";
-import { isJsonString, type JsonObject, type JsonValue } from "../json.js";
+import {
+  isJsonBoolean,
+  isJsonString,
+  type JsonObject,
+  type JsonValue,
+} from "../json.js";
 import { extractTokenHttp } from "../auth/token.js";
 import {
   inspectAccessToken,
+  isLuneOAuthToken,
   type VerifiedOAuthIdentity,
 } from "../auth/verify.js";
-import { makeClient } from "../api/client.js";
+import { makeClient, relayHopConfigured } from "../api/client.js";
 import {
   factsOf,
   fetchMcpContext,
@@ -46,7 +52,10 @@ import {
   type ReleaseView,
 } from "../releases.js";
 import { runtimeSetting, runtimeSiteUrl } from "../runtime-config.js";
-import { requiredScopeForTool } from "../tools/index.js";
+import {
+  canSingleDispatchToolCall,
+  requiredScopeForTool,
+} from "../tools/index.js";
 
 const SESSION_HEADER = "mcp-session-id";
 
@@ -65,6 +74,202 @@ type AnalyticsCredentialProbeFn = (
 
 interface HttpAppOptions {
   credentialProbe?: AnalyticsCredentialProbeFn;
+  isDraining?: () => boolean;
+}
+
+const SERVER_KEEP_ALIVE_TIMEOUT_MS = 310_000;
+
+const SERVER_HEADERS_TIMEOUT_MS = 60_000;
+
+const DRAIN_FORCE_TIMEOUT_MS = 115_000;
+
+const DRAIN_CLOSE_CAP_MS = 3_000;
+
+const PRIVATE_PEER_RANGES = (() => {
+  const list = new BlockList();
+  list.addSubnet("10.0.0.0", 8, "ipv4");
+  list.addSubnet("172.16.0.0", 12, "ipv4");
+  list.addSubnet("192.168.0.0", 16, "ipv4");
+  list.addSubnet("127.0.0.0", 8, "ipv4");
+  list.addAddress("::1", "ipv6");
+  list.addSubnet("fc00::", 7, "ipv6");
+  list.addSubnet("fe80::", 10, "ipv6");
+
+  return list;
+})();
+
+function isPrivateOrLoopbackIp(ip: string): boolean {
+  const family = isIP(ip) === 6 ? "ipv6" : "ipv4";
+
+  return PRIVATE_PEER_RANGES.check(ip, family);
+}
+
+let cachedTrustedProxyRaw: string | undefined;
+
+let cachedTrustedProxies = new BlockList();
+
+function normalizeIp(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  let candidate = raw.trim();
+
+  if (!candidate) return undefined;
+
+  if (candidate.startsWith("[") && candidate.endsWith("]")) {
+    candidate = candidate.slice(1, -1);
+  }
+
+  if (candidate.toLowerCase().startsWith("::ffff:")) {
+    const v4 = candidate.slice(7);
+
+    if (isIP(v4) === 4) return v4;
+  }
+
+  return isIP(candidate) === 0 ? undefined : candidate;
+}
+
+function trustedProxyBlockList(): BlockList {
+  const raw = process.env.TRUSTED_PROXY_CIDRS?.trim() ?? "";
+
+  if (raw === cachedTrustedProxyRaw) return cachedTrustedProxies;
+
+  cachedTrustedProxyRaw = raw;
+  const list = new BlockList();
+
+  if (raw) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+
+      if (Array.isArray(parsed)) {
+        for (const entry of parsed) {
+          if (!isJsonString(entry)) continue;
+          const [network, prefixText] = entry.trim().split("/");
+          const ip = normalizeIp(network);
+
+          if (!ip) continue;
+          const family = isIP(ip) === 6 ? "ipv6" : "ipv4";
+
+          if (prefixText === undefined) {
+            list.addAddress(ip, family);
+            continue;
+          }
+
+          const prefix = Number.parseInt(prefixText, 10);
+
+          if (Number.isInteger(prefix) && prefix >= 0) {
+            list.addSubnet(ip, prefix, family);
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed CIDR config; fail closed to final XFF hop.
+    }
+  }
+
+  cachedTrustedProxies = list;
+
+  return list;
+}
+
+export interface ForwardedIpRequest {
+  readonly headers: Request["headers"];
+  readonly socket?: { readonly remoteAddress?: string | undefined };
+}
+
+/**
+ * Extract the validated end-user IP for the authenticated upstream hop.
+ * Honors `X-Forwarded-For` only when the TCP peer is a local/private proxy hop,
+ * trusts `CF-Connecting-IP` only when the final XFF hop is in trusted CIDRs,
+ * and ignores any caller-supplied `X-Lune-Forwarded-For` header.
+ */
+export function forwardedClientIp(req: ForwardedIpRequest): string | undefined {
+  const peer = normalizeIp(req.socket?.remoteAddress);
+
+  if (peer === undefined || !isPrivateOrLoopbackIp(peer)) return peer;
+
+  const xff = headerValue(req.headers["x-forwarded-for"]);
+
+  const finalHop = xff
+    ? normalizeIp(xff.slice(xff.lastIndexOf(",") + 1))
+    : undefined;
+
+  if (finalHop) {
+    const family = isIP(finalHop) === 6 ? "ipv6" : "ipv4";
+
+    if (trustedProxyBlockList().check(finalHop, family)) {
+      const visitor = normalizeIp(headerValue(req.headers["cf-connecting-ip"]));
+
+      if (visitor) return visitor;
+    }
+
+    return finalHop;
+  }
+
+  return peer;
+}
+
+/**
+ * Buffer a single-dispatch OAuth `tools/call` response so an upstream API 401
+ * can be converted to an HTTP 401 + RFC 9728 `WWW-Authenticate` challenge
+ * before any response bytes are flushed to the client.
+ */
+async function dispatchSingleCallBuffered(
+  handler: McpHttpHandler,
+  req: Request,
+  res: Response,
+  context: McpAnalyticsContext,
+): Promise<void> {
+  let finished = false;
+  const abort = new AbortController();
+
+  res.on("close", () => {
+    if (!finished) abort.abort();
+  });
+
+  if (res.destroyed) abort.abort();
+
+  const webReq = await toWebRequest(req, req.body, { signal: abort.signal });
+  const response = await handler.fetch(webReq, { parsedBody: req.body });
+  const chunks: Uint8Array[] = [];
+
+  if (response.body !== null) {
+    for await (const chunk of response.body) {
+      if (abort.signal.aborted) break;
+      chunks.push(chunk);
+    }
+  }
+
+  if (abort.signal.aborted) return;
+
+  if (context.upstreamUnauthorized) {
+    finished = true;
+    sendUnauthorized(
+      req,
+      res,
+      req.body?.id,
+      "Access token is invalid; re-authenticate to continue.",
+      {
+        error: "invalid_token",
+        description: "The access token is invalid.",
+      },
+    );
+
+    return;
+  }
+
+  for (const [name, value] of response.headers) {
+    res.setHeader(name, value);
+  }
+
+  res.status(response.status);
+  finished = true;
+
+  if (chunks.length === 0) {
+    res.end();
+
+    return;
+  }
+
+  res.end(Buffer.concat(chunks));
 }
 
 async function probeCredential(
@@ -594,6 +799,44 @@ function credentialView(
 export function buildHttpApp(options: HttpAppOptions = {}): Express {
   const app = express();
   const remembered = new RememberedAnswers(REMEMBERED_CREDENTIALS);
+
+  if (options.isDraining) {
+    const isDraining = options.isDraining;
+    app.use((req, res, next) => {
+      if (isDraining()) {
+        res.setHeader("Connection", "close");
+
+        if (req.path !== "/health") {
+          res.setHeader("Retry-After", "1");
+          res.status(503).json({
+            jsonrpc: "2.0",
+            error: {
+              code: -32000,
+              message: "Server is shutting down; retry shortly.",
+            },
+            id: null,
+          });
+
+          return;
+        }
+      }
+
+      // Stamp Connection: close even on requests that entered before shutdown.
+      const originalWriteHead = res.writeHead.bind(res);
+
+      // SAFETY: preserves Express Response.writeHead overload signatures.
+      res.writeHead = ((...args: Parameters<Response["writeHead"]>) => {
+        if (isDraining() && !res.headersSent) {
+          res.setHeader("Connection", "close");
+        }
+
+        return originalWriteHead(...args);
+      }) as Response["writeHead"];
+
+      next();
+    });
+  }
+
   // CORS must run before JSON parsing so OPTIONS preflights short-circuit
   // before they touch routes that require a body.
   app.use((req, res, next) => {
@@ -797,6 +1040,160 @@ export function buildHttpApp(options: HttpAppOptions = {}): Express {
     );
   };
 
+  const serveSingleDispatch = async (
+    req: Request,
+    res: Response,
+    token: string,
+    verifiedIdentity: VerifiedOAuthIdentity | undefined,
+    forwardedFor: string | undefined,
+  ): Promise<void> => {
+    const rawSessionId = readSessionId(req);
+
+    const requestAnalyticsContext = analyticsContextFor(
+      req,
+      analyticsIdentityOf(token, verifiedIdentity),
+    );
+
+    // Fail closed on analytics until the API's trusted relay header arrives.
+    requestAnalyticsContext.captureEnabled = false;
+    requestAnalyticsContext.workspaceCredential = false;
+    requestAnalyticsContext.releases = PUBLIC_VIEW;
+    requestAnalyticsContext.singleDispatch = true;
+    requestAnalyticsContext.singleDispatchOAuth = Boolean(verifiedIdentity);
+    requestAnalyticsContext.requestRelayContext = true;
+
+    if (forwardedFor) requestAnalyticsContext.forwardedFor = forwardedFor;
+
+    requestAnalyticsContext.hydrateFromMcpContext = (body) => {
+      if (body.analytics_user_id) {
+        requestAnalyticsContext.identity = {
+          distinctId: body.analytics_user_id,
+          personless: body.analytics_personless === true,
+        };
+
+        if (rawSessionId) {
+          requestAnalyticsContext.sessionId = analyticsSessionIdOf(
+            rawSessionId,
+            requestAnalyticsContext.identity.distinctId,
+          );
+        }
+      }
+
+      // Opt-out always wins; a later refusal header never revokes an earlier grant.
+      if (body.analytics_suppressed === true) {
+        requestAnalyticsContext.captureOptOut = true;
+        requestAnalyticsContext.captureEnabled = false;
+      } else if (
+        body.analytics_capture_allowed === true &&
+        requestAnalyticsContext.captureOptOut !== true
+      ) {
+        requestAnalyticsContext.captureEnabled = true;
+      }
+
+      // Only remember capability facts when the full context body arrived, not refusal headers.
+      if (isJsonBoolean(body.workspace) && isJsonBoolean(body.figures)) {
+        const facts = factsOf(body);
+        remembered.remember(token, facts);
+        requestAnalyticsContext.workspaceCredential = facts.workspace;
+        requestAnalyticsContext.releases = answeredView(facts.releases);
+      }
+    };
+
+    await withAnalyticsContext(requestAnalyticsContext, () =>
+      requestAnalyticsContext.singleDispatchOAuth
+        ? dispatchSingleCallBuffered(handler, req, res, requestAnalyticsContext)
+        : nodeHandler(req, res, req.body),
+    );
+  };
+
+  const serveProbedRequest = async (
+    req: Request,
+    res: Response,
+    token: string,
+    verifiedIdentity: VerifiedOAuthIdentity | undefined,
+    forwardedFor: string | undefined,
+  ): Promise<void> => {
+    const probeStarted = Date.now();
+    const probeContext: McpAnalyticsContext = {};
+
+    if (forwardedFor) probeContext.forwardedFor = forwardedFor;
+
+    const analyticsProbe = await withAnalyticsContext(probeContext, () =>
+      probeRequestCredential(options, token),
+    );
+
+    const probeMs = Date.now() - probeStarted;
+
+    if (analyticsProbe?.status === "invalid") {
+      sendUnauthorized(
+        req,
+        res,
+        req.body?.id,
+        "Access token is invalid; re-authenticate to continue.",
+        {
+          error: "invalid_token",
+          description: "The access token is invalid.",
+        },
+      );
+
+      return;
+    }
+
+    // Resolved before the scope gate so an unlisted tool fails it exactly as an
+    // unknown one does, instead of demanding a scope for a tool not listed.
+    const credential = credentialView(token, analyticsProbe, remembered);
+    const requiredScopes = requiredToolScopes(req, credential.view.listed);
+
+    const missingScopes = verifiedIdentity
+      ? requiredScopes.filter(
+          (scope) => !verifiedIdentity.scopes.includes(scope),
+        )
+      : [];
+
+    if (missingScopes.length > 0) {
+      sendInsufficientScope(req, res, req.body?.id, missingScopes);
+
+      return;
+    }
+
+    // The probe's identity must win before the context is built: `$session_id`
+    // derives from the distinct id, so patching later would split one client.
+    const requestAnalyticsContext = analyticsContextFor(
+      req,
+      analyticsProbe?.identity ?? analyticsIdentityOf(token, verifiedIdentity),
+    );
+
+    if (analyticsProbe) {
+      // Only the opt-out may reshape the tool surface, and only an answered
+      // probe knows it; unknown keeps `request_capability` closed.
+      if (analyticsProbe.status === "valid") {
+        requestAnalyticsContext.captureOptOut =
+          analyticsProbe.suppressAnalytics === true;
+      }
+
+      requestAnalyticsContext.captureEnabled =
+        analyticsProbe.suppressAnalytics !== true &&
+        analyticsProbe.captureAllowed === true;
+      requestAnalyticsContext.probeMs = probeMs;
+    }
+
+    requestAnalyticsContext.singleDispatch = false;
+
+    if (forwardedFor) requestAnalyticsContext.forwardedFor = forwardedFor;
+
+    if (credential.workspace !== undefined) {
+      requestAnalyticsContext.workspaceCredential = credential.workspace;
+    }
+
+    requestAnalyticsContext.releases = credential.view;
+
+    // Entering the ALS scope here is what carries the context through the node
+    // adapter: the handler factory never sees the Express request.
+    await withAnalyticsContext(requestAnalyticsContext, () =>
+      nodeHandler(req, res, req.body),
+    );
+  };
+
   // POST is the only verb that can execute a tool, so it alone is gated on a
   // credential; GET and DELETE answer 405 without building a server.
   app.post(MCP_PATHS, async (req: Request, res: Response) => {
@@ -856,71 +1253,44 @@ export function buildHttpApp(options: HttpAppOptions = {}): Express {
       return;
     }
 
-    const analyticsProbe = await probeRequestCredential(options, token);
+    const forwardedFor = forwardedClientIp(req);
 
-    if (analyticsProbe?.status === "invalid") {
-      sendUnauthorized(
+    // Single-dispatch only on a configured HTTPS relay hop for modern buffered
+    // JSON-RPC 2.0 requests; indeterminate or under-scoped OAuth stays probed.
+    const oauthToken = isLuneOAuthToken(token);
+
+    const oauthEligible =
+      !oauthToken ||
+      (inspection.verifiedIdentity !== undefined &&
+        requiredToolScopes(req, PUBLIC_RELEASES).every((scope) =>
+          inspection.verifiedIdentity!.scopes.includes(scope),
+        ));
+
+    const canSingleDispatch =
+      relayHopConfigured() &&
+      options.credentialProbe === undefined &&
+      protocolVersionOf(req) === "2026-07-28" &&
+      oauthEligible &&
+      canSingleDispatchToolCall(req.body, analyticsEnabled());
+
+    if (canSingleDispatch) {
+      await serveSingleDispatch(
         req,
         res,
-        req.body?.id,
-        "Access token is invalid; re-authenticate to continue.",
-        {
-          error: "invalid_token",
-          description: "The access token is invalid.",
-        },
+        token,
+        inspection.verifiedIdentity,
+        forwardedFor,
       );
 
       return;
     }
 
-    // Resolved before the scope gate so an unlisted tool fails it exactly as an
-    // unknown one does, instead of demanding a scope for a tool not listed.
-    const credential = credentialView(token, analyticsProbe, remembered);
-    const requiredScopes = requiredToolScopes(req, credential.view.listed);
-
-    const missingScopes = inspection.verifiedIdentity
-      ? requiredScopes.filter(
-          (scope) => !inspection.verifiedIdentity!.scopes.includes(scope),
-        )
-      : [];
-
-    if (missingScopes.length > 0) {
-      sendInsufficientScope(req, res, req.body?.id, missingScopes);
-
-      return;
-    }
-
-    // The probe's identity must win before the context is built: `$session_id`
-    // derives from the distinct id, so patching later would split one client.
-    const requestAnalyticsContext = analyticsContextFor(
+    await serveProbedRequest(
       req,
-      analyticsProbe?.identity ??
-        analyticsIdentityOf(token, inspection.verifiedIdentity),
-    );
-
-    if (analyticsProbe) {
-      // Only the opt-out may reshape the tool surface, and only an answered
-      // probe knows it; unknown keeps `request_capability` closed.
-      if (analyticsProbe.status === "valid") {
-        requestAnalyticsContext.captureOptOut =
-          analyticsProbe.suppressAnalytics === true;
-      }
-
-      requestAnalyticsContext.captureEnabled =
-        analyticsProbe.suppressAnalytics !== true &&
-        analyticsProbe.captureAllowed === true;
-    }
-
-    if (credential.workspace !== undefined) {
-      requestAnalyticsContext.workspaceCredential = credential.workspace;
-    }
-
-    requestAnalyticsContext.releases = credential.view;
-
-    // Entering the ALS scope here is what carries the context through the node
-    // adapter: the handler factory never sees the Express request.
-    await withAnalyticsContext(requestAnalyticsContext, () =>
-      nodeHandler(req, res, req.body),
+      res,
+      token,
+      inspection.verifiedIdentity,
+      forwardedFor,
     );
   });
 
@@ -944,7 +1314,11 @@ function isBoundAddress(
 
 /** Start the HTTP server bound to `port`. Pass `0` for an OS-assigned port. */
 export function startHttpServer(port: number): HttpServer {
-  const app = buildHttpApp();
+  // The orchestrator sends SIGTERM, then SIGKILL after its stop timeout; Node's
+  // default exit would cut every in-flight tool call, so drain in that window.
+  let draining = false;
+
+  const app = buildHttpApp({ isDraining: () => draining });
   const handler: McpHttpHandler = app.locals.mcpHandler;
 
   const server = app.listen(port, () => {
@@ -953,9 +1327,10 @@ export function startHttpServer(port: number): HttpServer {
     console.log(`Lune MCP HTTP listening on :${boundPort}`);
   });
 
-  // The orchestrator sends SIGTERM, then SIGKILL after its stop timeout; Node's
-  // default exit would cut every in-flight tool call, so drain in that window.
-  let draining = false;
+  // Outlast the load balancer's 300s idle timeout while keeping Node's 60s
+  // headersTimeout for Slowloris protection.
+  server.keepAliveTimeout = SERVER_KEEP_ALIVE_TIMEOUT_MS;
+  server.headersTimeout = SERVER_HEADERS_TIMEOUT_MS;
 
   const drain = (signal: string): void => {
     if (draining) return;
@@ -967,18 +1342,25 @@ export function startHttpServer(port: number): HttpServer {
         process.exit(0);
       });
     });
+    server.closeIdleConnections();
 
     const force = setTimeout(() => {
       console.warn(
         "Lune MCP drain grace elapsed; aborting in-flight exchanges",
       );
-      void handler
+
+      const cleanup = handler
         .close()
         .catch(() => undefined)
-        .finally(
-          () => void flushAnalytics(1000).finally(() => process.exit(0)),
-        );
-    }, 24_000);
+        .finally(() => flushAnalytics(1000).catch(() => undefined));
+
+      const deadline = new Promise<void>((resolve) => {
+        const cap = setTimeout(resolve, DRAIN_CLOSE_CAP_MS);
+        cap.unref();
+      });
+
+      void Promise.race([cleanup, deadline]).finally(() => process.exit(0));
+    }, DRAIN_FORCE_TIMEOUT_MS);
 
     force.unref();
   };

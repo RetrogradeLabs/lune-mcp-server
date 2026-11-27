@@ -5,22 +5,47 @@ import {
   InProcessTTLCache,
   RedisCache,
   type RedisCacheClient,
+  type RedisClientEvent,
   type RedisClientFactory,
   type RedisClientOptions,
 } from "../../src/cache.js";
 
 type RedisErrorHandler = (cause: Error) => void;
 
+type RedisLifecycleHandler = () => void;
+
+interface FakeRedisHandlers {
+  error?: RedisErrorHandler;
+  ready?: RedisLifecycleHandler;
+  end?: RedisLifecycleHandler;
+  reconnecting?: RedisLifecycleHandler;
+}
+
 class FakeRedisClient implements RedisCacheClient {
-  readonly handlers: Partial<Record<"error", RedisErrorHandler>> = {};
+  readonly handlers: FakeRedisHandlers = {};
   readonly store = new Map<string, string>();
   connectImpl: () => Promise<void> = async () => undefined;
+  getDelayMs = 0;
   failOps = false;
   scanYields: Array<string | string[]> = [];
   options?: RedisClientOptions;
 
-  on(event: "error", listener: RedisErrorHandler): RedisCacheClient {
-    this.handlers[event] = listener;
+  on(event: "error", listener: RedisErrorHandler): RedisCacheClient;
+  on(
+    event: Exclude<RedisClientEvent, "error">,
+    listener: RedisLifecycleHandler,
+  ): RedisCacheClient;
+  on(
+    event: RedisClientEvent,
+    listener: RedisErrorHandler | RedisLifecycleHandler,
+  ): RedisCacheClient {
+    if (event === "error") {
+      // SAFETY: the overload signature binds event="error" to RedisErrorHandler.
+      this.handlers.error = listener as RedisErrorHandler;
+    } else {
+      // SAFETY: the non-error overload binds lifecycle events to RedisLifecycleHandler.
+      this.handlers[event] = listener as RedisLifecycleHandler;
+    }
 
     return this;
   }
@@ -32,6 +57,10 @@ class FakeRedisClient implements RedisCacheClient {
   }
 
   async get(key: string): Promise<string | null> {
+    if (this.getDelayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, this.getDelayMs));
+    }
+
     if (this.failOps) throw new Error("GET protocol error");
 
     return this.store.get(key) ?? null;
@@ -226,6 +255,34 @@ describe("RedisCache", () => {
     const redisCache = cache();
     fake.failOps = true;
     await expect(redisCache.clear()).resolves.toBeUndefined();
+  });
+
+  it("disables offline queue, bounds connect/command timeouts, and tracks disconnect state", async () => {
+    const redisCache = new RedisCache(
+      "redis://localhost:6379",
+      "mcp_tools",
+      60_000,
+      createRedisClient,
+      20,
+    );
+
+    expect(fake.options?.disableOfflineQueue).toBe(true);
+    expect(fake.options?.socket.connectTimeout).toBe(1000);
+
+    await redisCache.set("k", { ok: true });
+    fake.getDelayMs = 100;
+    expect(await redisCache.get("k")).toBeUndefined();
+
+    fake.getDelayMs = 0;
+    fake.handlers.reconnecting?.();
+    fake.connectImpl = async () => {
+      throw new Error("still reconnecting");
+    };
+
+    expect(await redisCache.get("k")).toBeUndefined();
+
+    fake.handlers.ready?.();
+    expect(await redisCache.get("k")).toEqual({ ok: true });
   });
 });
 

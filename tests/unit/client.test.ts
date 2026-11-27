@@ -70,6 +70,89 @@ describe("makeClient", () => {
 
     fetchSpy.mockRestore();
   });
+
+  it("does not auto-retry billable GETs on gateway 503 or mid-flight socket drop", async () => {
+    vi.stubEnv("LUNE_API_BASE_URL", "http://localhost:8000");
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response("upstream error", { status: 503 }));
+
+    await expect(
+      makeClient("lune_token_abc").get("papers/abc/fulltext"),
+    ).rejects.toThrow();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    fetchSpy.mockReset();
+    fetchSpy.mockRejectedValue(
+      Object.assign(new TypeError("fetch failed"), {
+        cause: Object.assign(new Error("socket closed"), {
+          code: "ECONNRESET",
+        }),
+      }),
+    );
+
+    await expect(
+      makeClient("lune_token_abc").get("papers/abc/fulltext"),
+    ).rejects.toThrow();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    fetchSpy.mockRestore();
+  });
+
+  it("retries billable GETs on pre-admission ECONNREFUSED and non-billable GETs on 503", async () => {
+    vi.stubEnv("LUNE_API_BASE_URL", "http://localhost:8000");
+    vi.useFakeTimers();
+
+    try {
+      const fetchSpy = vi
+        .spyOn(globalThis, "fetch")
+        .mockRejectedValueOnce(
+          Object.assign(new TypeError("fetch failed"), {
+            cause: new AggregateError(
+              [Object.assign(new Error("refused"), { code: "ECONNREFUSED" })],
+              "connect failed",
+            ),
+          }),
+        )
+        .mockResolvedValueOnce(new Response('{"body":"ok"}', { status: 200 }));
+
+      const settled = makeClient("lune_token_abc")
+        .get("papers/abc/fulltext")
+        .json();
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(settled).resolves.toEqual({ body: "ok" });
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+      // /conferences is billable and must NOT auto-retry on ambiguous 503.
+      fetchSpy.mockReset();
+      fetchSpy.mockResolvedValue(new Response(null, { status: 503 }));
+      await expect(
+        makeClient("lune_token_abc").get("conferences").json(),
+      ).rejects.toThrow();
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+      // /account/mcp-context is non-billable and retains 503 retry.
+      fetchSpy.mockReset();
+      fetchSpy
+        .mockResolvedValueOnce(new Response(null, { status: 503 }))
+        .mockResolvedValueOnce(
+          new Response('{"figures":true}', { status: 200 }),
+        );
+
+      const ctx = makeClient("lune_token_abc")
+        .get("account/mcp-context")
+        .json();
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(ctx).resolves.toEqual({ figures: true });
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
+  });
 });
 
 describe("fetchMcpContext", () => {

@@ -32,6 +32,7 @@ import {
 import ky from "ky";
 import { AsyncLocalStorage } from "node:async_hooks";
 
+import type { McpContextBody } from "./api/mcp-context.js";
 import type { ReleaseView } from "./releases.js";
 
 let posthogKey: string | null = null;
@@ -166,6 +167,16 @@ export interface McpAnalyticsContext {
   sessionId?: string;
   protocolVersion?: string;
   clientUserAgent?: string;
+  /** Per-request relay timing and single-dispatch state (never serialized raw). */
+  probeMs?: number;
+  apiMs?: number;
+  serverTiming?: string;
+  singleDispatch?: boolean;
+  singleDispatchOAuth?: boolean;
+  requestRelayContext?: boolean;
+  forwardedFor?: string;
+  upstreamUnauthorized?: boolean;
+  hydrateFromMcpContext?: (body: McpContextBody) => void;
 }
 
 export function withAnalyticsContext<T>(
@@ -596,7 +607,12 @@ export function captureMcp(
     const effectiveContext =
       context || scopedContext ? { ...context, ...scopedContext } : undefined;
 
-    if (effectiveContext?.captureEnabled === false) return false;
+    if (
+      effectiveContext?.captureOptOut === true ||
+      effectiveContext?.captureEnabled === false
+    ) {
+      return false;
+    }
 
     const identity = effectiveContext?.identity ?? {
       distinctId: "mcp-anonymous",

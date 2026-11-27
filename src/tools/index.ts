@@ -23,6 +23,7 @@ import {
 import { fetchMcpContext } from "../api/mcp-context.js";
 import { httpErrorToToolResult, isUnconfirmedDelivery } from "../errors.js";
 import {
+  isJsonNumber,
   isJsonObject,
   isJsonString,
   type JsonObject,
@@ -185,6 +186,106 @@ const HANDLERS = new Map<string, ToolHandler>(
     ] as const
   ).flatMap(([tools, handler]) => tools.map((t) => [t.name, handler] as const)),
 );
+
+const SINGLE_DISPATCH_TOOLS = new Set([
+  "search_papers",
+  "search_papers_many",
+  "get_paper_fulltext",
+  "get_paper_citations",
+  "search_related_papers",
+  "extract_from_papers",
+  "verify_claims",
+  "gather_evidence",
+  "search_research_guidance",
+  "get_research_guidance_doc",
+  "send_feedback",
+]);
+
+const VENUE_FILTER_TOOLS = new Set([
+  "search_papers",
+  "search_papers_many",
+  "verify_claims",
+  "gather_evidence",
+]);
+
+function isValidJsonRpcId(id: JsonValue | undefined): boolean {
+  return (
+    (isJsonString(id) && id.length > 0) ||
+    (isJsonNumber(id) && Number.isFinite(id))
+  );
+}
+
+/**
+ * Whether a JSON-RPC POST body is a single validated public-surface `tools/call`
+ * guaranteed to reach a protected Lune API endpoint without reading a global
+ * cache or short-circuiting on client-side conference lookup.
+ */
+export function canSingleDispatchToolCall(
+  body: JsonValue | undefined,
+  hosted: boolean,
+): boolean {
+  if (!isJsonObject(body)) return false;
+
+  if (body.jsonrpc !== "2.0" || !isValidJsonRpcId(body.id)) return false;
+
+  if (body.method !== "tools/call") return false;
+
+  if (!isJsonObject(body.params)) return false;
+
+  const name = body.params.name;
+
+  if (!isJsonString(name) || !SINGLE_DISPATCH_TOOLS.has(name)) return false;
+
+  const definition = TOOLS_BY_NAME.get(name);
+
+  if (!definition || definition.release !== undefined) return false;
+
+  const rawArgs = body.params.arguments ?? {};
+
+  if (!isJsonObject(rawArgs)) return false;
+
+  const { [LLM_MODEL_ARGUMENT]: _reportedModel, ...withoutModel } = rawArgs;
+  const args = hosted ? withoutModel : rawArgs;
+
+  if (Object.hasOwn(args, "source")) return false;
+
+  if (
+    VENUE_FILTER_TOOLS.has(name) &&
+    (Object.hasOwn(args, "conference") || Object.hasOwn(args, "venues"))
+  ) {
+    return false;
+  }
+
+  const validator = EXTERNAL_INPUT_VALIDATORS.get(name);
+
+  if (!validator) return false;
+
+  const cloned = structuredClone(args);
+
+  if (!validator(cloned)) return false;
+
+  return definition.inputSchema.safeParse(cloned).success;
+}
+
+function relayTimingProperties(
+  ctx: McpAnalyticsContext | undefined,
+): JsonObject {
+  if (!ctx) return {};
+
+  const entries: [string, JsonValue][] = [];
+
+  if (ctx.probeMs !== undefined) entries.push(["lune_probe_ms", ctx.probeMs]);
+
+  if (ctx.apiMs !== undefined) entries.push(["lune_api_ms", ctx.apiMs]);
+
+  if (ctx.serverTiming) entries.push(["lune_server_timing", ctx.serverTiming]);
+
+  if (ctx.singleDispatch !== undefined) {
+    entries.push(["lune_single_dispatch", ctx.singleDispatch]);
+  }
+
+  return Object.fromEntries(entries);
+}
 
 export function getAllToolDefinitions(): readonly ToolDef[] {
   return ALL_TOOLS;
@@ -756,6 +857,8 @@ export function registerAllTools(
         );
 
         if (analyticsEnabled()) {
+          const activeContext = analyticsContext?.();
+
           const properties: JsonObject = {
             $mcp_tool_name: name,
             $mcp_duration_ms: Date.now() - started,
@@ -763,27 +866,25 @@ export function registerAllTools(
               ? errorFacts(result)
               : { $mcp_is_error: false }),
             ...model,
+            ...relayTimingProperties(activeContext),
           };
 
-          captureMcp(
-            "$mcp_tool_call",
-            server,
-            analyticsContext?.(),
-            properties,
-          );
+          captureMcp("$mcp_tool_call", server, activeContext, properties);
         }
 
         return onTheWire(result);
       } catch (e) {
         if (analyticsEnabled()) {
           const type = thrownErrorType(e, ctx);
+          const activeContext = analyticsContext?.();
 
-          captureMcp("$mcp_tool_call", server, analyticsContext?.(), {
+          captureMcp("$mcp_tool_call", server, activeContext, {
             $mcp_tool_name: name,
             $mcp_duration_ms: Date.now() - started,
             $mcp_is_error: isLuneFailure(type),
             $mcp_error_type: type,
             ...model,
+            ...relayTimingProperties(activeContext),
           });
         }
 

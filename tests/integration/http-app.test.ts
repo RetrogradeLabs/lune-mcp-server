@@ -4,11 +4,19 @@
  * duplicated `mcp-session-id` header branch.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import type { Server as HttpServer } from "node:http";
+import { EventEmitter } from "node:events";
+import {
+  ClientRequest,
+  IncomingMessage,
+  type Server as HttpServer,
+} from "node:http";
+import https from "node:https";
+import { Socket } from "node:net";
 import { initAnalytics, resetAnalyticsForTests } from "../../src/analytics.js";
-import type { JsonObject } from "../../src/json.js";
+import { isJsonString, type JsonObject } from "../../src/json.js";
 import {
   buildHttpApp,
+  forwardedClientIp,
   startHttpServer,
   hostIsAllowed,
   originIsAllowed,
@@ -947,5 +955,218 @@ describe("per-credential releases on the hosted transport", () => {
     // past the release gate to the API.
     expect(response.error).toBeUndefined();
     expect(jsonObject(response.result, "tools/call result").isError).toBe(true);
+  });
+});
+
+describe("single-dispatch transport and keep-alive", () => {
+  it("skips the pre-flight mcp-context probe on eligible modern tools/call and hydrates analytics from X-Lune-Mcp-Context", async () => {
+    const capturedEvents: JsonObject[] = [];
+    const seenUrls: string[] = [];
+    const seenServernames: Array<string | undefined> = [];
+    const seenHosts: Array<string | undefined> = [];
+    const seenEncodings: Array<string | undefined> = [];
+    const seenRelayHeaders: Array<string | undefined> = [];
+    const seenContextReqHeaders: Array<string | undefined> = [];
+    const seenForwardedFor: Array<string | undefined> = [];
+
+    vi.stubEnv("LUNE_POSTHOG_KEY", "phc_test");
+    vi.stubEnv("LUNE_POSTHOG_HOST", "https://analytics.example.test");
+    vi.stubEnv("LUNE_MCP_ANALYTICS_DAILY_CAP", "100");
+    vi.stubEnv("LUNE_MCP_ANALYTICS_PER_IDENTITY_DAILY_CAP", "100");
+    vi.stubEnv("LUNE_API_BASE_URL", "https://upstream.local.test");
+    vi.stubEnv("LUNE_API_TLS_SERVERNAME", "api.luneresearch.com");
+    vi.stubEnv("LUNE_RELAY_AUTH_SECRET", "relay-secret-value");
+    vi.stubEnv("TRUSTED_PROXY_CIDRS", '["173.245.48.0/20"]');
+
+    initAnalytics((_url, req) => {
+      capturedEvents.push(req.json);
+    });
+
+    const httpsSpy = vi
+      .spyOn(https, "request")
+      .mockImplementation((url, opts, cb) => {
+        const target = String(url);
+        const options = opts && !(opts instanceof Function) ? opts : undefined;
+        const callback = cb;
+        const headers = options?.headers;
+        const headerMap: Record<string, string | undefined> = {};
+
+        if (headers && !Array.isArray(headers)) {
+          for (const [key, val] of Object.entries(headers)) {
+            if (isJsonString(val)) headerMap[key.toLowerCase()] = val;
+          }
+        }
+
+        seenUrls.push(target);
+        seenServernames.push(options?.servername);
+        seenHosts.push(headerMap.host);
+        seenEncodings.push(headerMap["accept-encoding"]);
+        seenRelayHeaders.push(headerMap["x-lune-relay-auth"]);
+        seenContextReqHeaders.push(headerMap["x-lune-mcp-context-request"]);
+        seenForwardedFor.push(headerMap["x-lune-forwarded-for"]);
+
+        const reqStub = new EventEmitter();
+
+        Object.setPrototypeOf(reqStub, ClientRequest.prototype);
+
+        if (!(reqStub instanceof ClientRequest)) {
+          throw new Error("Expected ClientRequest test double");
+        }
+
+        reqStub.end = () => {
+          const incoming = new IncomingMessage(new Socket());
+          incoming.statusCode = 200;
+          incoming.headers = {
+            "content-type": "application/json",
+            "server-timing": "auth;dur=1.2, quota;dur=3.4, total;dur=9.0",
+            "x-lune-mcp-context": JSON.stringify({
+              workspace: false,
+              figures: false,
+              analytics_user_id: "user-123",
+              analytics_personless: true,
+              analytics_suppressed: false,
+              analytics_capture_allowed: true,
+            }),
+          };
+          callback?.(incoming);
+          incoming.emit(
+            "data",
+            Buffer.from(
+              JSON.stringify({
+                results: [],
+                total: 0,
+                has_more: false,
+              }),
+            ),
+          );
+          incoming.emit("end");
+
+          return reqStub;
+        };
+
+        return reqStub;
+      });
+
+    const app = buildHttpApp();
+    const srv = app.listen(0);
+    await new Promise<void>((resolve) => srv.once("listening", resolve));
+    const srvPort = portOf(srv);
+
+    try {
+      const response = await rawRequest(
+        srvPort,
+        "POST",
+        "/mcp",
+        {
+          accept: "application/json, text/event-stream",
+          "mcp-protocol-version": "2026-07-28",
+          "mcp-method": "tools/call",
+          "mcp-name": "search_papers",
+          authorization: "Bearer lune_pat_single_dispatch",
+          "x-forwarded-for": "198.51.100.7, 173.245.48.5",
+          "cf-connecting-ip": "203.0.113.42",
+          "x-lune-forwarded-for": "1.2.3.4",
+        },
+        {
+          jsonrpc: "2.0",
+          id: 9,
+          method: "tools/call",
+          params: {
+            name: "search_papers",
+            arguments: { query: "flash attention" },
+            _meta: {
+              "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+              "io.modelcontextprotocol/clientInfo": {
+                name: "claude-code",
+                version: "2.1.121",
+              },
+              "io.modelcontextprotocol/clientCapabilities": {},
+            },
+          },
+        },
+      );
+
+      expect(response.status).toBe(200);
+      expect(seenUrls).toEqual(["https://upstream.local.test/api/v1/search"]);
+      expect(seenServernames).toEqual(["api.luneresearch.com"]);
+      expect(seenHosts).toEqual(["api.luneresearch.com"]);
+      expect(seenEncodings).toEqual(["identity"]);
+      expect(seenRelayHeaders).toEqual(["relay-secret-value"]);
+      expect(seenContextReqHeaders).toEqual(["1"]);
+      expect(seenForwardedFor).toEqual(["203.0.113.42"]);
+
+      expect(capturedEvents).toHaveLength(1);
+      expect(capturedEvents[0]?.distinct_id).toBe("user-123");
+      const props = jsonObject(capturedEvents[0]?.properties, "event props");
+      expect(props.lune_single_dispatch).toBe(true);
+      expect(props.lune_api_ms).toEqual(expect.any(Number));
+      expect(props.lune_server_timing).toBe(
+        "auth;dur=1.2, quota;dur=3.4, total;dur=9.0",
+      );
+    } finally {
+      httpsSpy.mockRestore();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      resetAnalyticsForTests();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("extracts CF-Connecting-IP only when the socket peer is local/private and final XFF hop is trusted", () => {
+    vi.stubEnv("TRUSTED_PROXY_CIDRS", '["173.245.48.0/20"]');
+
+    try {
+      const trustedReq = {
+        headers: {
+          "x-forwarded-for": "198.51.100.1, 173.245.48.9",
+          "cf-connecting-ip": "203.0.113.55",
+        },
+        socket: { remoteAddress: "10.0.0.1" },
+      };
+
+      expect(forwardedClientIp(trustedReq)).toBe("203.0.113.55");
+
+      const untrustedReq = {
+        headers: {
+          "x-forwarded-for": "198.51.100.1, 198.51.100.9",
+          "cf-connecting-ip": "203.0.113.55",
+        },
+        socket: { remoteAddress: "10.0.0.1" },
+      };
+
+      expect(forwardedClientIp(untrustedReq)).toBe("198.51.100.9");
+
+      const publicPeerReq = {
+        headers: {
+          "x-forwarded-for": "198.51.100.1, 173.245.48.9",
+          "cf-connecting-ip": "203.0.113.55",
+        },
+        socket: { remoteAddress: "198.51.100.44" },
+      };
+
+      expect(forwardedClientIp(publicPeerReq)).toBe("198.51.100.44");
+
+      const missingPeerReq = {
+        headers: {
+          "x-forwarded-for": "198.51.100.1, 173.245.48.9",
+          "cf-connecting-ip": "203.0.113.55",
+        },
+      };
+
+      expect(forwardedClientIp(missingPeerReq)).toBeUndefined();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("sets server keepAliveTimeout above 300s while keeping headersTimeout at 60s", async () => {
+    const srv = startHttpServer(0);
+    await new Promise<void>((resolve) => srv.once("listening", resolve));
+
+    try {
+      expect(srv.keepAliveTimeout).toBe(310_000);
+      expect(srv.headersTimeout).toBe(60_000);
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
   });
 });
