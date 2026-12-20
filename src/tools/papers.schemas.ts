@@ -21,6 +21,10 @@ export const pathSegmentId = (description: string) =>
 
 const CONFERENCE_NAME = z.string().max(NAME_MAX_LENGTH);
 
+// The API's snake_case identifier rule, advertised so a bad key is refused
+// here, by name, before the API is called.
+const SNAKE_IDENTIFIER = /^[a-z][a-z0-9_]*$/;
+
 const VENUE_NAMES = z
   .array(z.string().min(1).max(NAME_MAX_LENGTH))
   .max(VENUES_MAX);
@@ -262,7 +266,7 @@ export const ExtractInput = z.object({
       z.object({
         name: z
           .string()
-          .min(1)
+          .regex(SNAKE_IDENTIFIER)
           .describe(
             "snake_case identifier; becomes the key for this field on every row " +
               "(e.g. `dataset`, `headline_accuracy`).",
@@ -380,7 +384,7 @@ export const GatherEvidenceInput = z.object({
       z.object({
         key: z
           .string()
-          .min(1)
+          .regex(SNAKE_IDENTIFIER)
           .describe("snake_case id for this evidence slot."),
         description: z
           .string()

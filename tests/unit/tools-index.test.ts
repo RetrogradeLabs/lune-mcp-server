@@ -700,6 +700,48 @@ describe("dispatchToolCall", () => {
     expect(toolText(result)).toContain(field);
   });
 
+  it.each([
+    ["gather_evidence", "requirements.0.key", "Headline_accuracy"],
+    ["gather_evidence", "requirements.0.key", "1st_result"],
+    ["extract_from_papers", "fields.0.name", "headline-accuracy"],
+  ])(
+    "refuses %s's non-snake_case %s %j before any call, as the API would",
+    async (name, field, identifier) => {
+      const upstream = createFakeKy(() => jsonReply({}));
+
+      const args =
+        name === "gather_evidence"
+          ? {
+              task: "t",
+              queries: ["q"],
+              requirements: [{ key: identifier, description: "d" }],
+            }
+          : {
+              paper_ids: ["paper-1"],
+              fields: [{ name: identifier, type: "string" }],
+              instruction: "Extract it.",
+            };
+
+      const result = await dispatchToolCall(upstream.ky, name, args);
+
+      expect(result.isError).toBe(true);
+      expect(toolText(result)).toContain(field);
+      expect(upstream.calls).toEqual([]);
+    },
+  );
+
+  it("sends a snake_case requirement key on to the API", async () => {
+    const upstream = createFakeKy(() => jsonReply({}));
+
+    await dispatchToolCall(upstream.ky, "gather_evidence", {
+      task: "t",
+      queries: ["q"],
+      requirements: [{ key: "headline_accuracy_2", description: "d" }],
+    });
+
+    expect(upstream.calls.map((call) => call.url)).toEqual(["evidence/gather"]);
+  });
+
   const LONG_NAME = "x".repeat(201);
 
   describe.each([

@@ -1099,7 +1099,7 @@
               "properties": {
                 "name": {
                   "type": "string",
-                  "minLength": 1,
+                  "pattern": "^[a-z][a-z0-9_]*$",
                   "description": "snake_case identifier; becomes the key for this field on every row (e.g. `dataset`, `headline_accuracy`)."
                 },
                 "type": {
@@ -1364,7 +1364,7 @@
               "properties": {
                 "key": {
                   "type": "string",
-                  "minLength": 1,
+                  "pattern": "^[a-z][a-z0-9_]*$",
                   "description": "snake_case id for this evidence slot."
                 },
                 "description": {
