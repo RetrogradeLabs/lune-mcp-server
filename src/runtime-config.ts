@@ -16,6 +16,7 @@ const RUNTIME_SETTINGS = {
   MCP_DOCS_URL: runtimeDefaults.docs_url,
   MCP_ALLOWED_ORIGINS: '["http://localhost:3000","http://localhost:1420"]',
   OPENAI_APPS_CHALLENGE_TOKEN: "local-development-token",
+  MUSE_CHALLENGE_TOKEN: "local-development-token",
 } as const;
 
 export type RuntimeSettingName = keyof typeof RUNTIME_SETTINGS;

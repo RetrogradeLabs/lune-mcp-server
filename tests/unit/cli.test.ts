@@ -121,6 +121,7 @@ describe("hosted configuration", () => {
     MCP_DOCS_URL: "https://example.test/docs/mcp",
     MCP_ALLOWED_ORIGINS: '["https://example.test"]',
     OPENAI_APPS_CHALLENGE_TOKEN: "challenge",
+    MUSE_CHALLENGE_TOKEN: "challenge",
   };
 
   function stubHostedSettings(except?: keyof typeof HOSTED_SETTINGS): void {

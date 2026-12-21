@@ -466,6 +466,12 @@ const OPENAI_APPS_CHALLENGE_TOKEN = runtimeSetting(
   "OPENAI_APPS_CHALLENGE_TOKEN",
 );
 
+const MUSE_CHALLENGE_TOKEN = runtimeSetting("MUSE_CHALLENGE_TOKEN");
+
+// Muse puts the token in the path. Answering only the configured one keeps
+// another Muse account from claiming this host.
+const MUSE_CHALLENGE_PATH = `/.well-known/muse-challenge/${MUSE_CHALLENGE_TOKEN}`;
+
 /**
  * The endpoint aliases, as RFC 9728 resource-identifier suffixes. `""` is the
  * canonical bare origin. RFC 9728 §3.3 makes these path-aware and NOT
@@ -934,6 +940,12 @@ export function buildHttpApp(options: HttpAppOptions = {}): Express {
   app.get(OPENAI_APPS_CHALLENGE_PATH, (_req: Request, res: Response) => {
     res.set("Cache-Control", "public, max-age=86400");
     res.type("text/plain").send(OPENAI_APPS_CHALLENGE_TOKEN);
+  });
+
+  // Meta Muse domain-ownership challenge, fetched with no credentials.
+  app.get(MUSE_CHALLENGE_PATH, (_req: Request, res: Response) => {
+    res.set("Cache-Control", "public, max-age=86400");
+    res.type("text/plain").send(`muse-challenge=${MUSE_CHALLENGE_TOKEN}`);
   });
 
   // Directory crawlers probe the MCP host, not the apex, so point them at the

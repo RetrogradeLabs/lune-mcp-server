@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { runtimeSetting } from "../../src/runtime-config.js";
 import { startHttpServer } from "../../src/transport/streamableHttp.js";
 import type { Server as HttpServer } from "node:http";
 import { jsonRpcObject } from "../support/http.js";
@@ -201,6 +202,21 @@ describe("HTTP transport", () => {
     expect(r.headers.get("content-type")).toMatch(/text\/plain/);
     const token = await r.text();
     expect(token.length).toBeGreaterThan(10);
+  });
+
+  it("answers the Muse domain-ownership challenge for its own token only", async () => {
+    const token = runtimeSetting("MUSE_CHALLENGE_TOKEN");
+    const base = `http://localhost:${port}/.well-known/muse-challenge`;
+
+    const own = await fetch(`${base}/${token}`);
+
+    expect(own.status).toBe(200);
+    expect(own.headers.get("content-type")).toMatch(/text\/plain/);
+    expect(await own.text()).toBe(`muse-challenge=${token}`);
+
+    const other = await fetch(`${base}/another-accounts-token`);
+
+    expect(other.status).toBe(404);
   });
 
   it("redirects favicon probes to the marketing asset", async () => {
