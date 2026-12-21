@@ -195,6 +195,176 @@ describe("resolveConferenceArg via search_papers", () => {
     expect(calls.some((call) => call.url === "search/batch")).toBe(false);
   });
 
+  it("refuses a venue packed with its Findings instead of reading the pair as one", async () => {
+    // As one token bag, "CVPR, CVPR Findings" matches CVPR Findings alone.
+    const { ky, calls } = routedKy({
+      get: {
+        conferences: [
+          ...PACKED_CONFERENCES,
+          {
+            short_name: "CVPR Findings",
+            full_name:
+              "Findings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition",
+          },
+        ],
+      },
+      post: { search: { results: [] } },
+    });
+
+    for (const packed of [
+      "CVPR, CVPR Findings",
+      "CVPR, and CVPR Findings",
+      "CVPR, or CVPR Findings",
+      "CVPR And CVPR Findings",
+      "CVPR & CVPR Findings",
+      "CVPR + CVPR Findings",
+    ]) {
+      const result = await callPaperTool(ky, "search_papers", {
+        query: "x",
+        venues: [packed],
+      });
+
+      expect(result.isError).toBe(true);
+      expect(textOf(result)).toContain(
+        'pass each as its own item: ["CVPR","CVPR Findings"].',
+      );
+    }
+
+    expect(calls.some((call) => call.url === "search")).toBe(false);
+  });
+
+  it("refuses names packed into one item, never a topic", async () => {
+    const { ky, calls } = routedKy({
+      get: {
+        conferences: [
+          ...PACKED_CONFERENCES,
+          {
+            short_name: "USENIX Security",
+            full_name: "USENIX Security Symposium",
+          },
+          {
+            short_name: "S&P",
+            full_name: "IEEE Symposium on Security and Privacy",
+          },
+          {
+            short_name: "KDD",
+            full_name:
+              "ACM SIGKDD Conference on Knowledge Discovery and Data Mining",
+          },
+        ],
+      },
+      post: { search: { results: [] } },
+    });
+
+    const result = await callPaperTool(ky, "search_papers", {
+      query: "x",
+      venues: ["USENIX Sec / IEEE S&P"],
+    });
+
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain(
+      'pass each as its own item: ["USENIX Security","S&P"].',
+    );
+
+    const joined = await callPaperTool(ky, "search_papers", {
+      query: "x",
+      venues: ["S&P & USENIX Security"],
+    });
+
+    expect(textOf(joined)).toContain(
+      'pass each as its own item: ["S&P","USENIX Security"].',
+    );
+
+    const serial = await callPaperTool(ky, "search_papers", {
+      query: "x",
+      venues: ["USENIX Sec, IEEE S&P, or KDD"],
+    });
+
+    expect(textOf(serial)).toContain(
+      'pass each as its own item: ["USENIX Security","S&P","KDD"].',
+    );
+
+    const either = await callPaperTool(ky, "search_papers", {
+      query: "x",
+      venues: ["USENIX Sec or IEEE S&P"],
+    });
+
+    expect(textOf(either)).toContain(
+      'pass each as its own item: ["USENIX Security","S&P"].',
+    );
+    expect(calls.some((call) => call.url === "search")).toBe(false);
+
+    // Split on "and", this topic would read as KDD and ICML.
+    await callPaperTool(ky, "search_papers", {
+      query: "x",
+      venues: ["Data Mining and Machine Learning"],
+    });
+
+    expect(jsonBodyOf(callTo(calls, "search")).venues).toEqual([
+      "Data Mining and Machine Learning",
+    ]);
+  });
+
+  it("reads a name that holds a separator as the one venue it names", async () => {
+    const { ky, calls } = routedKy({
+      get: {
+        conferences: [
+          ...PACKED_CONFERENCES,
+          {
+            short_name: "ACM MM",
+            full_name: "ACM International Conference on Multimedia",
+          },
+          {
+            short_name: "LICS",
+            full_name: "ACM/IEEE Symposium on Logic in Computer Science",
+          },
+          { short_name: "ESEC", full_name: "European Software Engineering" },
+          {
+            short_name: "FSE",
+            full_name: "Foundations of Software Engineering",
+          },
+          { short_name: "ESEC/FSE", full_name: "ESEC and FSE, held jointly" },
+        ],
+      },
+      post: { search: { results: [] } },
+    });
+
+    await callPaperTool(ky, "search_papers", {
+      query: "x",
+      venues: ["ACM/IEEE LICS", "ESEC/FSE"],
+    });
+
+    expect(jsonBodyOf(callTo(calls, "search")).venues).toEqual([
+      "LICS",
+      "ESEC/FSE",
+    ]);
+  });
+
+  it("resolves a string that names one venue twice to that venue", async () => {
+    const { ky, calls } = routedKy({
+      get: {
+        conferences: [
+          ...PACKED_CONFERENCES,
+          {
+            short_name: "USENIX Security",
+            full_name: "USENIX Security Symposium",
+          },
+        ],
+      },
+      post: { search: { results: [] } },
+    });
+
+    await callPaperTool(ky, "search_papers", {
+      query: "x",
+      venues: ["CVPR, CVPR", "USENIX Sec / USENIX Security Symposium"],
+    });
+
+    expect(jsonBodyOf(callTo(calls, "search")).venues).toEqual([
+      "CVPR",
+      "USENIX Security",
+    ]);
+  });
+
   it("points a packed conference filter at venues", async () => {
     const { ky, calls } = routedKy({
       get: { conferences: PACKED_CONFERENCES },
@@ -267,7 +437,7 @@ describe("resolveConferenceArg via search_papers", () => {
     ]);
   });
 
-  it("resolves an unlisted venue to itself, not to a listed one it prefixes", async () => {
+  it("resolves an unlisted venue to its canonical name through the full catalog", async () => {
     const listed = [
       {
         short_name: "EUROCRYPT",

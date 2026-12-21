@@ -6,7 +6,9 @@
  * API's own error path. The numbered match stages live inline below.
  *
  * Strict-by-default: no Levenshtein / typo matching, since a false match (wrong
- * conference) is worse than no match.
+ * conference) is worse than no match. A lone token is a whole name, often of an
+ * unlisted venue: it never abbreviates (`ICS` is not ICSE) or matches a word of
+ * a full name (`Science` is not FOCS).
  *
  * Ambiguity contract: when input ties multiple candidates, return
  * `{ kind: "ambiguous", candidates }` (never silently pick one) so the caller can
@@ -45,20 +47,60 @@ interface Match {
   targetSize: number;
 }
 
+interface PreparedCandidate {
+  short_name: string;
+  shortN: string;
+  fullN: string;
+  shortTokens: string[];
+  nameTokens: string[];
+}
+
+// A packed list resolves every part against the whole catalog, and normalizing
+// it again for each part cost up to 240 ms a call. No caller edits a used list.
+const PREPARED = new WeakMap<
+  readonly ConferenceCandidate[],
+  readonly PreparedCandidate[]
+>();
+
+function prepare(
+  candidates: readonly ConferenceCandidate[],
+): readonly PreparedCandidate[] {
+  const known = PREPARED.get(candidates);
+
+  if (known) return known;
+
+  const prepared = candidates.map((c) => ({
+    short_name: c.short_name,
+    shortN: normalize(c.short_name),
+    fullN: normalize(c.full_name ?? ""),
+    shortTokens: tokens(c.short_name),
+    nameTokens: tokens(`${c.short_name} ${c.full_name ?? ""}`),
+  }));
+
+  PREPARED.set(candidates, prepared);
+
+  return prepared;
+}
+
+type TokenTest = (target: string, input: string) => boolean;
+
+const PREFIX: TokenTest = (target, input) => target.startsWith(input);
+
+const WHOLE: TokenTest = (target, input) => target === input;
+
 function tryStage(
   inputTokens: string[],
-  candidates: readonly ConferenceCandidate[],
-  selector: (c: ConferenceCandidate) => string,
+  candidates: readonly PreparedCandidate[],
+  targetTokensOf: (c: PreparedCandidate) => string[],
+  matchesToken: TokenTest,
 ): FuzzyMatchResult {
   const matches: Match[] = [];
 
   for (const c of candidates) {
-    const targetTokens = tokens(selector(c));
-
-    if (targetTokens.length === 0) continue;
+    const targetTokens = targetTokensOf(c);
 
     const allMatch = inputTokens.every((it) =>
-      targetTokens.some((tt) => tt.startsWith(it)),
+      targetTokens.some((tt) => matchesToken(tt, it)),
     );
 
     if (!allMatch) continue;
@@ -83,6 +125,20 @@ function tryStage(
   };
 }
 
+/** The candidate `input` names exactly, ignoring case and punctuation. */
+export function exactShortName(
+  input: string,
+  candidates: readonly ConferenceCandidate[],
+): string | null {
+  const inputN = normalize(input);
+
+  if (!inputN) return null;
+
+  return (
+    prepare(candidates).find((c) => c.shortN === inputN)?.short_name ?? null
+  );
+}
+
 /**
  * Resolve a fuzzy user-supplied conference name. See module docstring for
  * the algorithm. The caller distinguishes the three outcomes:
@@ -96,21 +152,19 @@ export function resolveConferenceShortName(
 ): FuzzyMatchResult {
   const inputN = normalize(input);
 
-  if (!inputN) return { kind: "none" };
+  // One character names nothing, though it is a whole token of S&P.
+  if (inputN.length < 2) return { kind: "none" };
 
   // 1. Exact case-insensitive on short_name. Short_names are unique by
   //    construction so a hit here is unambiguous.
-  for (const c of candidates) {
-    if (normalize(c.short_name) === inputN) {
-      return { kind: "match", short_name: c.short_name };
-    }
-  }
+  const exact = exactShortName(input, candidates);
+
+  if (exact) return { kind: "match", short_name: exact };
 
   // 2. Exact case-insensitive on full_name. Full_names should also be
   //    unique; defensively only return on a single hit.
-  const fullExact = candidates.filter(
-    (c) => c.full_name && normalize(c.full_name) === inputN,
-  );
+  const catalog = prepare(candidates);
+  const fullExact = catalog.filter((c) => c.fullN === inputN);
 
   if (fullExact.length === 1) {
     return { kind: "match", short_name: fullExact[0]!.short_name };
@@ -123,16 +177,19 @@ export function resolveConferenceShortName(
     };
   }
 
-  // 3a. Token-prefix match against short_name only.
+  // 3a. Token match against short_name only, by prefix for a multi-token input.
   const inputTokens = tokens(input);
-  const shortStage = tryStage(inputTokens, candidates, (c) => c.short_name);
+  const lone = inputTokens.length === 1;
 
-  if (shortStage.kind !== "none") return shortStage;
-
-  // 3b. Widen to short_name ∪ full_name only when stage 3a found nothing.
-  return tryStage(
+  const shortStage = tryStage(
     inputTokens,
-    candidates,
-    (c) => `${c.short_name} ${c.full_name ?? ""}`,
+    catalog,
+    (c) => c.shortTokens,
+    lone ? WHOLE : PREFIX,
   );
+
+  if (shortStage.kind !== "none" || lone) return shortStage;
+
+  // 3b. Widen to short_name ∪ full_name, whole tokens only.
+  return tryStage(inputTokens, catalog, (c) => c.nameTokens, WHOLE);
 }

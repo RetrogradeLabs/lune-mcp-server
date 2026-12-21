@@ -5,6 +5,7 @@ import { HEAVY_TOOL_TIMEOUT_MS } from "../api/client.js";
 import { httpErrorToToolResult } from "../errors.js";
 import {
   type ConferenceCandidate,
+  exactShortName,
   resolveConferenceShortName,
 } from "./_fuzzy.js";
 import {
@@ -324,31 +325,46 @@ class ConferenceArgumentError extends Error {}
 
 // What agents put between names packed into one string, once each whitespace
 // run is one space. Beside a separator, `\s*` rescans a long run quadratically.
-const NAME_SEPARATOR = / ?[,;/] ?| or /i;
+const NAME_SEPARATOR = / ?[,;/] ?(?:or )?| or /i;
 
-/** The canonical short names when `raw` packs several conferences into one
- *  string and every part is a match; otherwise null. */
+// Between exact short names, "and", "&" and "+" join too, even after a comma
+// ("A, B, and C"); between fuzzy parts they would split a topic.
+const EXACT_NAME_SEPARATOR =
+  / ?[,;/] ?(?:(?:or|and|&|\+) )?| (?:or|and|&|\+) /i;
+
+/** The distinct canonical short names `raw` packs into one string when
+ *  `nameOf` names each of its two or more parts; otherwise null. */
 function packedConferences(
   raw: string,
-  list: readonly ConferenceCandidate[],
+  separator: RegExp,
+  nameOf: (part: string) => string | null,
 ): string[] | null {
   const parts = raw
     .replace(/\s+/g, " ")
-    .split(NAME_SEPARATOR)
+    .split(separator)
     .filter((part) => part.trim() !== "");
 
   if (parts.length < 2) return null;
 
-  const names: string[] = [];
+  const names = new Set<string>();
 
   for (const part of parts) {
-    const result = resolveConferenceShortName(part, list);
+    const name = nameOf(part);
 
-    if (result.kind !== "match") return null;
-    names.push(result.short_name);
+    if (name === null) return null;
+    names.add(name);
   }
 
-  return names;
+  return [...names];
+}
+
+function fuzzyName(
+  part: string,
+  list: readonly ConferenceCandidate[],
+): string | null {
+  const result = resolveConferenceShortName(part, list);
+
+  return result.kind === "match" ? result.short_name : null;
 }
 
 function packedMessage(
@@ -364,18 +380,36 @@ function packedMessage(
         "or make one call per conference.";
 }
 
+/** The one venue a packed string names, however often; else a refusal that
+ *  names each venue as an item. */
+function onePackedName(
+  field: ConferenceField,
+  raw: string,
+  names: readonly string[],
+): string {
+  if (names.length > 1) {
+    throw new ConferenceArgumentError(packedMessage(field, raw, names));
+  }
+
+  return names[0]!;
+}
+
 /**
  * Fetch the conferences list (cached on the API side for 10 min and
  * cached again on this side via `cachedJson`) and use it to canonicalise
  * a user-supplied conference identifier. The list includes unlisted venues:
- * their papers stay searchable, and a name matched against the listed ones
- * alone could resolve to a different venue it happens to prefix.
+ * their papers stay searchable, so their names canonicalise too.
  *
+ *   • Exact short names packed into one string ("CVPR, CVPR Findings",
+ *     "CVPR and CVPR Findings") → a `ConferenceArgumentError` naming them as
+ *     separate items, checked before the fuzzy match because the whole string
+ *     also matches one of them. A whole exact name is never split.
  *   • Exact / unique fuzzy match → return the canonical `short_name`.
  *   • Ambiguous → a `ConferenceArgumentError` naming the candidates, so the
  *     agent can retry with a more specific input.
- *   • Several names in one string, each a match ("ACL, EMNLP") → a
- *     `ConferenceArgumentError` naming them as separate items.
+ *   • Several names in one string, each a match ("USENIX Sec, IEEE S&P") → a
+ *     `ConferenceArgumentError` naming them as separate items. A string
+ *     whose names all match one venue resolves to it.
  *   • No match / endpoint unreachable → return the raw input unchanged
  *     and let the downstream call's 404 or 422 surface as the agent's signal.
  */
@@ -408,6 +442,16 @@ function matchConferenceArg(
 ): string {
   if (!list) return raw;
 
+  const named = exactShortName(raw, list);
+
+  if (named) return named;
+
+  const exact = packedConferences(raw, EXACT_NAME_SEPARATOR, (part) =>
+    exactShortName(part, list),
+  );
+
+  if (exact) return onePackedName(field, raw, exact);
+
   const result = resolveConferenceShortName(raw, list);
 
   switch (result.kind) {
@@ -419,13 +463,11 @@ function matchConferenceArg(
           `${result.candidates.join(", ")}. Retry with a more specific name.`,
       );
     case "none": {
-      const packed = packedConferences(raw, list);
+      const packed = packedConferences(raw, NAME_SEPARATOR, (part) =>
+        fuzzyName(part, list),
+      );
 
-      if (packed) {
-        throw new ConferenceArgumentError(packedMessage(field, raw, packed));
-      }
-
-      return raw;
+      return packed ? onePackedName(field, raw, packed) : raw;
     }
   }
 }

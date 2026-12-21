@@ -4,8 +4,9 @@
  * Pins four contracts:
  *   1. Common abbreviations / casing variants resolve to the canonical
  *      `short_name` (`usenix sec` → `USENIX Security`).
- *   2. The matcher is strict: typos and over-broad single-letter inputs do
- *      NOT silently route an agent's query to the wrong conference.
+ *   2. The matcher is strict: typos, single letters and the acronyms of
+ *      venues outside the catalog do NOT silently route an agent's query to
+ *      the wrong conference.
  *   3. When multiple candidates tie at the most-specific match level, we
  *      flag `ambiguous` and surface the candidate list (e.g. `usenix`
  *      against a corpus that contains both `USENIX Security` and
@@ -120,20 +121,37 @@ describe("resolveConferenceShortName: exact + abbreviated matches", () => {
     });
   });
 
-  it("single-letter input is ambiguous when multiple short_names share the prefix", () => {
-    // 'S' prefixes both 'S&P' and 'USENIX Security', and both tokenise to size
-    // 2, so they tie at the most-specific level. Better told than guessed.
-    const result = resolveConferenceShortName("S", CONFERENCES);
-    expect(result.kind).toBe("ambiguous");
+  it("a single letter matches nothing, though S&P tokenises to 's' and 'p'", () => {
+    expect(resolveConferenceShortName("S", CONFERENCES)).toEqual({
+      kind: "none",
+    });
+    expect(resolveConferenceShortName("p", CONFERENCES)).toEqual({
+      kind: "none",
+    });
+  });
 
-    if (result.kind === "ambiguous") {
-      expect(result.candidates.sort()).toEqual(["S&P", "USENIX Security"]);
-    }
+  it("still resolves a two-letter name and one-letter tokens beside others", () => {
+    const corpus: ConferenceCandidate[] = [
+      ...CONFERENCES,
+      {
+        short_name: "ACM MM",
+        full_name: "ACM International Conference on Multimedia",
+      },
+    ];
+
+    expect(resolveConferenceShortName("MM", corpus)).toEqual({
+      kind: "match",
+      short_name: "ACM MM",
+    });
+    expect(resolveConferenceShortName("IEEE S&P", corpus)).toEqual({
+      kind: "match",
+      short_name: "S&P",
+    });
   });
 });
 
 describe("resolveConferenceShortName: ambiguity", () => {
-  it("flags ambiguity when two candidates share an input prefix in their short_name", () => {
+  it("flags ambiguity when two short names share the input word", () => {
     // The case the user raised: `usenix` alone is consistent with USENIX
     // Security and USENIX Privacy; guessing routes the query to the wrong one.
     const corpus: ConferenceCandidate[] = [
@@ -210,6 +228,98 @@ describe("resolveConferenceShortName: non-matches", () => {
     });
   });
 
+  // Live catalog rows. Prefix matching routed each venue below, none of them
+  // listed, to one of these (2026-12-21: `DIS` read as SODA or NDSS).
+  const LISTED: ConferenceCandidate[] = [
+    {
+      short_name: "SODA",
+      full_name: "ACM-SIAM Symposium on Discrete Algorithms",
+    },
+    {
+      short_name: "NDSS",
+      full_name: "Network and Distributed System Security Symposium",
+    },
+    {
+      short_name: "ICSE",
+      full_name: "International Conference on Software Engineering",
+    },
+    {
+      short_name: "ICCV",
+      full_name: "IEEE/CVF International Conference on Computer Vision",
+    },
+    {
+      short_name: "CCS",
+      full_name: "ACM Conference on Computer and Communications Security",
+    },
+    {
+      short_name: "HPCA",
+      full_name:
+        "IEEE International Symposium on High-Performance Computer Architecture",
+    },
+    {
+      short_name: "ICLR",
+      full_name: "International Conference on Learning Representations",
+    },
+    { short_name: "RTSS", full_name: "IEEE Real-Time Systems Symposium" },
+  ];
+
+  it.each([
+    "DIS",
+    "ACM DIS",
+    "DISC",
+    "ICS",
+    "ICC",
+    "IEEE ICC",
+    "CC",
+    "HPC",
+    "RE",
+  ])("a venue outside the catalog (%s) matches nothing", (name) => {
+    expect(resolveConferenceShortName(name, LISTED)).toEqual({
+      kind: "none",
+    });
+  });
+
+  it("never matches a lone word against full names", () => {
+    const corpus: ConferenceCandidate[] = [
+      ...LISTED,
+      {
+        short_name: "FOCS",
+        full_name: "IEEE Annual Symposium on Foundations of Computer Science",
+      },
+      {
+        short_name: "LICS",
+        full_name: "ACM/IEEE Symposium on Logic in Computer Science",
+      },
+      {
+        short_name: "KDD",
+        full_name:
+          "ACM SIGKDD Conference on Knowledge Discovery and Data Mining",
+      },
+    ];
+
+    for (const word of ["Science", "Distributed", "SIGKDD"]) {
+      expect(resolveConferenceShortName(word, corpus)).toEqual({
+        kind: "none",
+      });
+    }
+
+    expect(resolveConferenceShortName("ACM SIGKDD", corpus)).toEqual({
+      kind: "match",
+      short_name: "KDD",
+    });
+  });
+
+  it("still resolves a listed venue named with its publisher", () => {
+    expect(resolveConferenceShortName("ACM CCS", LISTED)).toEqual({
+      kind: "match",
+      short_name: "CCS",
+    });
+    expect(resolveConferenceShortName("IEEE ICCV", LISTED)).toEqual({
+      kind: "match",
+      short_name: "ICCV",
+    });
+  });
+
   it("handles empty / whitespace input", () => {
     expect(resolveConferenceShortName("", CONFERENCES)).toEqual({
       kind: "none",
@@ -269,21 +379,18 @@ describe("resolveConferenceShortName: degenerate candidates", () => {
     // a pure-punctuation short_name has zero target tokens and is skipped.
     const corpus: ConferenceCandidate[] = [
       { short_name: "!!!", full_name: "@@@" },
-      {
-        short_name: "ICML",
-        full_name: "International Conference on Machine Learning",
-      },
+      { short_name: "USENIX Security", full_name: "USENIX Security Symposium" },
     ];
 
-    expect(resolveConferenceShortName("icm", corpus)).toEqual({
+    expect(resolveConferenceShortName("usenix sec", corpus)).toEqual({
       kind: "match",
-      short_name: "ICML",
+      short_name: "USENIX Security",
     });
   });
 
   it("widens to stage 3b and tolerates a null full_name in the combined selector", () => {
-    // `repres` matches no short_name token, so stage 3b builds
-    // `${short_name} ${full_name ?? ""}` and the `?? ""` arm fires here.
+    // `learning representations` matches no short_name token, so stage 3b
+    // builds `${short_name} ${full_name ?? ""}`, never the word "null".
     const corpus: ConferenceCandidate[] = [
       { short_name: "ZZZ", full_name: null },
       {
@@ -292,23 +399,25 @@ describe("resolveConferenceShortName: degenerate candidates", () => {
       },
     ];
 
-    expect(resolveConferenceShortName("repres", corpus)).toEqual({
-      kind: "match",
-      short_name: "ICLR",
+    expect(
+      resolveConferenceShortName("learning representations", corpus),
+    ).toEqual({ kind: "match", short_name: "ICLR" });
+    expect(resolveConferenceShortName("zzz null", corpus)).toEqual({
+      kind: "none",
     });
   });
 
   it("picks the most-specific candidate when a later match is smaller", () => {
-    // `lin` prefix-matches a 3-token and a 1-token short_name; the smaller
-    // target wins, which forces the `m.targetSize < minSize` update later.
+    // `linguistics` is a token of a 3-token and a 2-token short_name; the
+    // smaller target wins, which forces the `m.targetSize < minSize` update.
     const corpus: ConferenceCandidate[] = [
       { short_name: "Computational Linguistics Workshop", full_name: "x" },
-      { short_name: "Linguistics", full_name: "y" },
+      { short_name: "Linguistics Workshop", full_name: "y" },
     ];
 
-    expect(resolveConferenceShortName("lin", corpus)).toEqual({
+    expect(resolveConferenceShortName("linguistics", corpus)).toEqual({
       kind: "match",
-      short_name: "Linguistics",
+      short_name: "Linguistics Workshop",
     });
   });
 });
