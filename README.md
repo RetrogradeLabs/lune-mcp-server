@@ -2,6 +2,8 @@
 
 <!-- mcp-name: com.luneresearch/lune -->
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-retrogradelabs-lune-mcp-server-c2c6b32e/badge.svg)](https://www.tensorblock.co/mcp/servers/github-retrogradelabs-lune-mcp-server-c2c6b32e)
+
 The official [Lune Research](https://luneresearch.com) MCP server. It lets an
 AI agent search the full text of papers from top-tier venues, follow citations,
 and look up curated research-methodology guidance, so its answers can cite each
